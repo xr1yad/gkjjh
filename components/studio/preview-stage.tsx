@@ -20,6 +20,23 @@ import { coverFit, PreviewRenderer } from '@/lib/studio/renderer'
 import { formatTimecode, useStudio } from '@/lib/studio/store'
 import { cn } from '@/lib/utils'
 
+/**
+ * `requestVideoFrameCallback` is not in the current TS DOM lib, so declare the
+ * slice of it we rely on for real decoded-frame gating.
+ */
+type VideoFrameMetadata = {
+  mediaTime: number
+  presentedFrames: number
+  expectedDisplayTime: number
+}
+
+type FrameCallbackVideo = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (now: number, metadata: VideoFrameMetadata) => void,
+  ) => number
+  cancelVideoFrameCallback?: (handle: number) => void
+}
+
 export function PreviewStage() {
   const studio = useStudio()
   const {
@@ -59,6 +76,7 @@ export function PreviewStage() {
   const [box, setBox] = useState({ w: 0, h: 0 })
   const [guides, setGuides] = useState(true)
   const [fps, setFps] = useState(0)
+  const [dropped, setDropped] = useState(0)
 
   const live = useRef({
     playing,
@@ -125,8 +143,34 @@ export function PreviewStage() {
     let publishedAt = 0
     let published = 0
     let virtual = 0
-    let frames = 0
-    let fpsAt = performance.now()
+    let drawn = 0
+
+    /* --- Decoded-frame gating ------------------------------------------- */
+    // Uploading a 4K frame costs ~33 MB of bus traffic, so it must happen at
+    // most once per decoded frame rather than on every animation tick.
+    let dirty = false
+    let frameMediaTime: number | null = null
+    let lastUploadedTime = -1
+    let presentedFrames = 0
+    let presentedAt = presentedFrames
+    let statsAt = performance.now()
+    let rvfcHandle = 0
+    let rvfcVideo: FrameCallbackVideo | null = null
+
+    const onVideoFrame = (_now: number, metadata: VideoFrameMetadata) => {
+      dirty = true
+      frameMediaTime = metadata.mediaTime
+      presentedFrames = metadata.presentedFrames
+      if (rvfcVideo?.requestVideoFrameCallback) {
+        rvfcHandle = rvfcVideo.requestVideoFrameCallback(onVideoFrame)
+      }
+    }
+
+    const registerFrameCallback = (video: FrameCallbackVideo) => {
+      if (rvfcVideo === video || !video.requestVideoFrameCallback) return
+      rvfcVideo = video
+      rvfcHandle = video.requestVideoFrameCallback(onVideoFrame)
+    }
 
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop)
@@ -134,9 +178,10 @@ export function PreviewStage() {
       const dt = Math.min((now - last) / 1000, 0.1)
       last = now
 
-      renderer.resize(frameRef.current.w || 320, frameRef.current.h || 180)
+      const previewFrame = frameRef.current
+      renderer.resize(previewFrame.w || 320, previewFrame.h || 180)
 
-      const video = videoRef.current
+      const video = videoRef.current as FrameCallbackVideo | null
       let time = virtual
 
       // An external seek wins over the local clock.
@@ -146,8 +191,18 @@ export function PreviewStage() {
       }
 
       if (video && state.clip) {
-        renderer.uploadFrame(video)
-        time = video.currentTime
+        registerFrameCallback(video)
+        const supportsRvfc = !!video.requestVideoFrameCallback
+        // Without rVFC, fall back to detecting a changed currentTime.
+        const changed = supportsRvfc ? dirty : video.currentTime !== lastUploadedTime
+        if (changed) {
+          renderer.uploadFrame(video)
+          lastUploadedTime = video.currentTime
+          dirty = false
+        }
+        // mediaTime is the true presentation time; currentTime is quantised to
+        // the animation tick and makes the timecode jitter.
+        time = frameMediaTime ?? video.currentTime
         if (time >= state.trimOut - 0.03) {
           if (state.loop) {
             video.currentTime = state.trimIn
@@ -174,11 +229,22 @@ export function PreviewStage() {
         cover: coverFit(sourceAspect, state.targetAspect),
       })
 
-      frames += 1
-      if (now - fpsAt > 500) {
-        setFps(Math.round((frames * 1000) / (now - fpsAt)))
-        frames = 0
-        fpsAt = now
+      drawn += 1
+      if (now - statsAt > 500) {
+        const span = (now - statsAt) / 1000
+        const presentedDelta = presentedFrames - presentedAt
+        // Report the real presented rate when the browser gives us one.
+        setFps(Math.round((presentedDelta > 0 ? presentedDelta : drawn) / span))
+        const sourceFps = state.clip?.fps ?? null
+        if (sourceFps && presentedDelta > 0 && state.playing) {
+          const expected = sourceFps * span
+          setDropped(Math.max(0, Math.round(expected - presentedDelta)))
+        } else {
+          setDropped(0)
+        }
+        drawn = 0
+        presentedAt = presentedFrames
+        statsAt = now
       }
 
       if (now - publishedAt > 66) {
@@ -190,10 +256,25 @@ export function PreviewStage() {
     raf = requestAnimationFrame(loop)
     return () => {
       cancelAnimationFrame(raf)
+      if (rvfcVideo?.cancelVideoFrameCallback && rvfcHandle) {
+        rvfcVideo.cancelVideoFrameCallback(rvfcHandle)
+      }
       renderer.destroy()
       rendererRef.current = null
     }
   }, [canvasRef, videoRef])
+
+  /* Cap the preview texture and DPR so 4K sources stop dominating the frame. */
+  useEffect(() => {
+    const renderer = rendererRef.current
+    if (!renderer) return
+    const dpr = typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1
+    const heavy = !!clip && Math.max(clip.width, clip.height) >= 2560
+    renderer.setDprCap(heavy ? 1.5 : 2)
+    const longest = Math.max(frame.w, frame.h) * Math.min(dpr, heavy ? 1.5 : 2)
+    // Only downscale when the source is at least 2x the preview surface.
+    renderer.setMaxTextureDim(longest > 0 ? Math.round(longest * 2) : Number.POSITIVE_INFINITY)
+  }, [clip, frame.w, frame.h])
 
   useEffect(() => {
     const video = videoRef.current
@@ -249,7 +330,15 @@ export function PreviewStage() {
         <div className="ml-auto flex items-center gap-1.5">
           <Chip>{outputSize.width}×{outputSize.height}</Chip>
           <Chip tone={fps > 45 ? 'active' : fps > 24 ? 'default' : 'warn'}>{fps} fps preview</Chip>
-          <Chip>{clip ? 'source: local file' : 'source: internal signal'}</Chip>
+          {dropped > 0 ? <Chip tone="warn">{dropped} dropped</Chip> : null}
+          {clip ? (
+            <Chip>
+              {clip.width}×{clip.height}
+              {clip.fps ? ` · ${Math.round(clip.fps)} fps source` : ' · source'}
+            </Chip>
+          ) : (
+            <Chip>source: internal signal</Chip>
+          )}
         </div>
       </div>
 

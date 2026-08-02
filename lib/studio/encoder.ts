@@ -9,13 +9,18 @@
  */
 
 import {
+  ALL_FORMATS,
   AudioBufferSource,
+  BlobSource,
   BufferTarget,
   CanvasSource,
+  Input,
   Mp4OutputFormat,
   Output,
+  VideoSampleSink,
   WebMOutputFormat,
   canEncodeVideo,
+  type InputVideoTrack,
   type MetadataTags,
   type VideoCodec,
 } from 'mediabunny'
@@ -25,6 +30,7 @@ import {
   type AudioRenderRequest,
 } from './audio'
 import type { DeviceProfile } from './devices'
+import { clampFps, frameCount as computeFrameCount, frameTimestamps } from './frame-clock'
 import { applyFtypBrand } from './mp4-brand'
 import { coverFit, PreviewRenderer, type UniformValues } from './renderer'
 import type { Cue, ExportState, Layer, MetadataState, SubtitleState } from './store'
@@ -50,10 +56,18 @@ export type EncodeRequest = {
   audioReq: AudioRenderRequest | null
 }
 
+export type HardwarePreference = 'prefer-hardware' | 'prefer-software' | 'no-preference'
+
 export type EncodeResult = {
   blob: Blob
   extension: 'mp4' | 'webm'
   frames: number
+  /** The acceleration path the encoder actually accepted, so it is verifiable. */
+  acceleration: HardwarePreference
+  /** True when frames came from the sequential decoder rather than seek fallback. */
+  sequential: boolean
+  /** Frames the source had no new picture for, re-encoded from the previous one. */
+  duplicated: number
 }
 
 export type EncodeProgress = {
@@ -63,10 +77,18 @@ export type EncodeProgress = {
   bytes: number
 }
 
-let cachedCodec: { codec: VideoCodec; extension: 'mp4' | 'webm' } | null = null
+export type ResolvedCodec = {
+  codec: VideoCodec
+  extension: 'mp4' | 'webm'
+  acceleration: HardwarePreference
+}
+
+let cachedCodec: ResolvedCodec | null = null
 
 /** Picks the best video codec matching user preferences and hardware capabilities. */
-export async function resolveCodec(preferredEncoder?: 'hardware' | 'software') {
+export async function resolveCodec(
+  preferredEncoder?: 'hardware' | 'software',
+): Promise<ResolvedCodec> {
   if (typeof window === 'undefined' || !('VideoEncoder' in window)) {
     throw new Error('WebCodecs is unavailable in this browser, so local encoding cannot run.')
   }
@@ -83,20 +105,45 @@ export async function resolveCodec(preferredEncoder?: 'hardware' | 'software') {
 
   for (const candidate of candidates) {
     if (await canEncodeVideo(candidate.codec, { hardwareAcceleration: accel })) {
-      cachedCodec = candidate
-      return candidate
+      cachedCodec = { ...candidate, acceleration: accel }
+      return cachedCodec
     }
   }
 
   // Fallback check without strict acceleration preference
   for (const candidate of candidates) {
     if (await canEncodeVideo(candidate.codec)) {
-      cachedCodec = candidate
-      return candidate
+      cachedCodec = { ...candidate, acceleration: 'no-preference' }
+      return cachedCodec
     }
   }
 
   throw new Error('No hardware or software video encoder is available in this browser.')
+}
+
+/**
+ * Reads the true frame rate of a clip's primary video track.
+ *
+ * Only a prefix of packets is scanned, which is enough for an accurate estimate
+ * without walking the whole file. Returns null when it cannot be determined.
+ */
+export async function detectSourceFrameRate(url: string): Promise<number | null> {
+  let input: Input | null = null
+  try {
+    const response = await fetch(url)
+    if (!response.ok) return null
+    const blob = await response.blob()
+    input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
+    const track = await input.getPrimaryVideoTrack()
+    if (!track) return null
+    const stats = await track.computePacketStats(120)
+    const rate = stats.averagePacketRate
+    return Number.isFinite(rate) && rate > 0 ? rate : null
+  } catch {
+    return null
+  } finally {
+    input?.dispose()
+  }
 }
 
 /** Deterministic RNG so a given seed always reproduces the same variant. */
@@ -319,8 +366,8 @@ export async function encodeVariant(
   signal: { aborted: boolean },
   onProgress: (progress: EncodeProgress) => void,
 ): Promise<EncodeResult> {
-  const { codec, extension } = await resolveCodec(req.exportCfg.encoder)
-  const video = await loadVideo(req.sourceUrl)
+  const { codec, extension, acceleration } = await resolveCodec(req.exportCfg.encoder)
+  const fps = clampFps(req.fps)
 
   const width = Math.max(2, Math.round(req.width / 2) * 2)
   const height = Math.max(2, Math.round(req.height / 2) * 2)
@@ -344,6 +391,16 @@ export async function encodeVariant(
     if (image) images.set(layer.url, image)
   }
 
+  // Export always uploads at full quality; only the preview caps texture size.
+  renderer.setMaxTextureDim(Number.POSITIVE_INFINITY)
+
+  const target = new BufferTarget()
+  // Real muxed byte count, instead of guessing linearly from the bitrate.
+  let writtenBytes = 0
+  target.onwrite = (_start, end) => {
+    writtenBytes = Math.max(writtenBytes, end)
+  }
+
   const output = new Output({
     format:
       extension === 'mp4'
@@ -351,7 +408,7 @@ export async function encodeVariant(
             fastStart: req.metadata.atomOrder === 'moov-first' ? 'in-memory' : false,
           })
         : new WebMOutputFormat(),
-    target: new BufferTarget(),
+    target,
   })
 
   // Add Video Track
@@ -362,7 +419,7 @@ export async function encodeVariant(
     hardwareAcceleration:
       req.exportCfg.encoder === 'hardware' ? 'prefer-hardware' : 'prefer-software',
   })
-  output.addVideoTrack(videoSource, { frameRate: req.fps })
+  output.addVideoTrack(videoSource, { frameRate: fps })
 
   // Render & Mux Audio Track if Audio is requested and present
   let renderedAudioBuffer: AudioBuffer | null = null
@@ -385,35 +442,98 @@ export async function encodeVariant(
 
   output.setMetadataTags(buildTags(req))
 
-  const frameCount = Math.max(1, Math.round((req.trimOut - req.trimIn) * req.fps))
-  const sourceAspect = video.videoWidth / Math.max(video.videoHeight, 1)
+  /*
+   * Preferred path: mediabunny decodes the trim span in one monotonic pass, so
+   * every packet is decoded at most once. The old per-frame `<video>` seek path
+   * is kept strictly as a fallback for tracks we cannot open or decode.
+   */
+  let input: Input | null = null
+  let track: InputVideoTrack | null = null
+  try {
+    const response = await fetch(req.sourceUrl)
+    if (!response.ok) throw new Error('The source clip could not be read for decoding.')
+    const blob = await response.blob()
+    input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
+    const candidate = await input.getPrimaryVideoTrack()
+    track = candidate && (await candidate.canDecode()) ? candidate : null
+  } catch {
+    track = null
+  }
+  if (!track && input) {
+    input.dispose()
+    input = null
+  }
+
+  let fallbackVideo: HTMLVideoElement | null = null
+  let sourceAspect = width / height
+  if (track) {
+    const [displayWidth, displayHeight] = await Promise.all([
+      track.getDisplayWidth(),
+      track.getDisplayHeight(),
+    ])
+    sourceAspect = displayWidth / Math.max(displayHeight, 1)
+  } else {
+    fallbackVideo = await loadVideo(req.sourceUrl)
+    sourceAspect = fallbackVideo.videoWidth / Math.max(fallbackVideo.videoHeight, 1)
+  }
+
+  const totalFrames = computeFrameCount(req.trimIn, req.trimOut, fps)
   const cover = coverFit(sourceAspect, width / height)
   const started = performance.now()
+  let encodedFrames = 0
+  let duplicated = 0
+
+  /** Composites and encodes whatever frame is currently on the GPU. */
+  const emitFrame = async (index: number) => {
+    const sourceTime = req.trimIn + index / fps
+    renderer.draw({ time: sourceTime, uniforms: req.uniforms, cover })
+    ctx.drawImage(glCanvas, 0, 0, width, height)
+    drawOverlays(ctx, req, sourceTime, images)
+    await videoSource.add(index / fps, 1 / fps)
+    encodedFrames = index + 1
+    const elapsed = (performance.now() - started) / 1000
+    onProgress({
+      frame: encodedFrames,
+      frames: totalFrames,
+      fps: elapsed > 0 ? Math.round(encodedFrames / elapsed) : 0,
+      bytes: writtenBytes,
+    })
+  }
 
   try {
     await output.start()
 
-    for (let i = 0; i < frameCount; i += 1) {
-      if (signal.aborted) throw new DOMException('Encode canceled', 'AbortError')
-
-      const sourceTime = req.trimIn + i / req.fps
-      await seekTo(video, sourceTime)
-
-      renderer.uploadFrame(video)
-      renderer.draw({ time: sourceTime, uniforms: req.uniforms, cover })
-
-      ctx.drawImage(glCanvas, 0, 0, width, height)
-      drawOverlays(ctx, req, sourceTime, images)
-
-      await videoSource.add(i / req.fps, 1 / req.fps)
-
-      const elapsed = (performance.now() - started) / 1000
-      onProgress({
-        frame: i + 1,
-        frames: frameCount,
-        fps: elapsed > 0 ? Math.round((i + 1) / elapsed) : 0,
-        bytes: Math.round(((i + 1) / frameCount) * req.bitrate * 1_000_000 * ((req.trimOut - req.trimIn) / 8)),
-      })
+    if (track) {
+      const sink = new VideoSampleSink(track)
+      let index = 0
+      for await (const sample of sink.samplesAtTimestamps(
+        frameTimestamps(req.trimIn, req.trimOut, fps),
+      )) {
+        if (signal.aborted) throw new DOMException('Encode canceled', 'AbortError')
+        if (sample) {
+          const frame = sample.toVideoFrame()
+          try {
+            renderer.uploadFrame(frame)
+          } finally {
+            // Both handles must be released or the decoder stalls at 4K120.
+            frame.close()
+            sample.close()
+          }
+        } else {
+          // No new picture for this timestamp: intentionally hold the previous
+          // frame, which is correct when the target rate exceeds the source.
+          duplicated += 1
+        }
+        await emitFrame(index)
+        index += 1
+      }
+    } else if (fallbackVideo) {
+      for (let i = 0; i < totalFrames; i += 1) {
+        if (signal.aborted) throw new DOMException('Encode canceled', 'AbortError')
+        await seekTo(fallbackVideo, req.trimIn + i / fps)
+        renderer.uploadFrame(fallbackVideo)
+        await emitFrame(i)
+      }
     }
 
     await output.finalize()
@@ -430,16 +550,22 @@ export async function encodeVariant(
     return {
       blob: new Blob([buffer], { type: extension === 'mp4' ? 'video/mp4' : 'video/webm' }),
       extension,
-      frames: frameCount,
+      frames: Math.max(1, encodedFrames),
+      acceleration,
+      sequential: !!track,
+      duplicated,
     }
   } catch (error) {
     await output.cancel().catch(() => {})
     throw error
   } finally {
     renderer.destroy()
-    video.src = ''
-    video.removeAttribute('src')
-    video.load()
+    input?.dispose()
+    if (fallbackVideo) {
+      fallbackVideo.src = ''
+      fallbackVideo.removeAttribute('src')
+      fallbackVideo.load()
+    }
   }
 }
 

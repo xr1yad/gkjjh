@@ -1,3 +1,5 @@
+import { SUPPORTED_FPS } from './frame-clock'
+
 export type DeviceCurve = {
   warm: number
   lift: number
@@ -135,7 +137,8 @@ export const RESOLUTIONS = [
   { id: '2160', label: '2160p 4K', short: 2160 },
 ] as const
 
-export const FRAMERATES = [24, 25, 30, 50, 60] as const
+/** Re-exported from the frame clock so timing math stays the single source of truth. */
+export const FRAMERATES = SUPPORTED_FPS
 
 export const LANGUAGES = [
   'English (US)',

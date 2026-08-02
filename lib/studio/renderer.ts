@@ -1,4 +1,5 @@
 import { EFFECTS } from './effects'
+import { textureUploadSize } from './frame-clock'
 
 const VERT = `
 attribute vec2 a_pos;
@@ -439,12 +440,32 @@ function compile(gl: WebGLRenderingContext, type: number, src: string) {
 
 export type UniformValues = Record<string, number>
 
+/** Resolves the pixel size of any upload source, or null when it has no frame yet. */
+function sourceSize(source: TexImageSource): { width: number; height: number } | null {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    if (source.readyState < 2 || !source.videoWidth) return null
+    return { width: source.videoWidth, height: source.videoHeight }
+  }
+  const candidate = source as { displayWidth?: number; displayHeight?: number; width?: number; height?: number }
+  const width = candidate.displayWidth ?? candidate.width ?? 0
+  const height = candidate.displayHeight ?? candidate.height ?? 0
+  if (!width || !height) return null
+  return { width, height }
+}
+
 export class PreviewRenderer {
   private gl: WebGLRenderingContext
   private program: WebGLProgram
   private texture: WebGLTexture
   private locations = new Map<string, WebGLUniformLocation | null>()
   private hasFrame = false
+  /** Dimensions currently allocated on the GPU, so uploads can reuse storage. */
+  private texWidth = 0
+  private texHeight = 0
+  private maxTextureDim = Number.POSITIVE_INFINITY
+  private dprCap = 2
+  private scratch: HTMLCanvasElement | null = null
+  private scratchCtx: CanvasRenderingContext2D | null = null
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = (canvas.getContext('webgl2', {
@@ -498,10 +519,30 @@ export class PreviewRenderer {
    * Sizes the drawing buffer. Pass `exact` to bypass devicePixelRatio scaling,
    * which the encoder needs so the buffer matches the output resolution 1:1.
    */
+  /**
+   * Caps the longest edge of the uploaded texture. Sources larger than this are
+   * downscaled once through a reused scratch canvas before hitting the GPU,
+   * which keeps 4K preview uploads from dominating the frame budget.
+   * Pass `Infinity` (the default) for full-quality export uploads.
+   */
+  setMaxTextureDim(maxDim: number) {
+    const next = Number.isFinite(maxDim) && maxDim > 0 ? Math.round(maxDim) : Number.POSITIVE_INFINITY
+    if (next === this.maxTextureDim) return
+    this.maxTextureDim = next
+    // Force a reallocation on the next upload since the target size changed.
+    this.texWidth = 0
+    this.texHeight = 0
+  }
+
+  /** Lowers the devicePixelRatio ceiling used by `resize` for heavy sources. */
+  setDprCap(cap: number) {
+    this.dprCap = Number.isFinite(cap) && cap > 0 ? cap : 2
+  }
+
   resize(width: number, height: number, exact = false) {
     const dpr = exact
       ? 1
-      : Math.min(typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1, 2)
+      : Math.min(typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1, this.dprCap)
     const w = Math.max(2, Math.round(width * dpr))
     const h = Math.max(2, Math.round(height * dpr))
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -511,20 +552,66 @@ export class PreviewRenderer {
     this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
   }
 
-  uploadFrame(video: HTMLVideoElement) {
+  /**
+   * Uploads one decoded frame. Accepts a `<video>` element (preview) or a
+   * `VideoFrame` (export), and reuses the existing texture storage via
+   * `texSubImage2D` whenever the dimensions are unchanged.
+   */
+  uploadFrame(source: TexImageSource | null | undefined) {
+    if (!source) return
     const gl = this.gl
-    if (video.readyState < 2 || !video.videoWidth) return
+    const natural = sourceSize(source)
+    if (!natural) return
+
+    const target = textureUploadSize(natural.width, natural.height, this.maxTextureDim)
+    let upload: TexImageSource = source
+    if (target.width !== natural.width || target.height !== natural.height) {
+      const scaled = this.downscale(source, target.width, target.height)
+      if (scaled) upload = scaled
+    }
+
     gl.bindTexture(gl.TEXTURE_2D, this.texture)
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+      if (target.width !== this.texWidth || target.height !== this.texHeight) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, upload)
+        this.texWidth = target.width
+        this.texHeight = target.height
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, upload)
+      }
       this.hasFrame = true
     } catch {
+      this.texWidth = 0
+      this.texHeight = 0
       this.hasFrame = false
+    }
+  }
+
+  /** Draws an oversized source into one reused offscreen canvas. */
+  private downscale(source: TexImageSource, width: number, height: number) {
+    if (typeof document === 'undefined') return null
+    if (!this.scratch) {
+      this.scratch = document.createElement('canvas')
+      this.scratchCtx = this.scratch.getContext('2d', { alpha: false })
+    }
+    const ctx = this.scratchCtx
+    if (!ctx || !this.scratch) return null
+    if (this.scratch.width !== width || this.scratch.height !== height) {
+      this.scratch.width = width
+      this.scratch.height = height
+    }
+    try {
+      ctx.drawImage(source as CanvasImageSource, 0, 0, width, height)
+      return this.scratch
+    } catch {
+      return null
     }
   }
 
   clearFrame() {
     this.hasFrame = false
+    this.texWidth = 0
+    this.texHeight = 0
   }
 
   draw(opts: { time: number; uniforms: UniformValues; cover: [number, number, number, number] }) {
@@ -546,6 +633,8 @@ export class PreviewRenderer {
 
   destroy() {
     const gl = this.gl
+    this.scratch = null
+    this.scratchCtx = null
     gl.deleteTexture(this.texture)
     gl.deleteProgram(this.program)
     const lose = gl.getExtension('WEBGL_lose_context')

@@ -14,6 +14,7 @@ import {
   ToggleRow,
 } from '@/components/studio/controls'
 import { ASPECTS, FRAMERATES, RESOLUTIONS } from '@/lib/studio/devices'
+import { HFR_THRESHOLD, suggestBitrate, willDuplicateFrames } from '@/lib/studio/frame-clock'
 import { formatBytes, useStudio } from '@/lib/studio/store'
 import { cn } from '@/lib/utils'
 
@@ -80,9 +81,19 @@ export function ExportPanel() {
             <SelectField
               value={String(exportCfg.fps)}
               onChange={(fps) => patchExport({ fps: Number(fps) })}
-              options={FRAMERATES.map((f) => ({ value: String(f), label: `${f} fps` }))}
+              options={FRAMERATES.map((f) => ({
+                value: String(f),
+                label: f > HFR_THRESHOLD ? `${f} fps HFR` : `${f} fps`,
+              }))}
             />
           </FieldRow>
+          {duplicates ? (
+            <p className="mb-2 flex items-start gap-1.5 font-mono text-[10px] leading-relaxed text-muted-foreground">
+              <TriangleAlert className="mt-px size-3 shrink-0 text-primary" />
+              Target {exportCfg.fps} fps is above the {Math.round(clip?.fps ?? 0)} fps source —
+              frames will be duplicated, not interpolated.
+            </p>
+          ) : null}
           <FieldRow label="Profile">
             <SegmentedControl
               value={exportCfg.codec}

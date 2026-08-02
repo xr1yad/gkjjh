@@ -26,7 +26,14 @@ import {
   type DeviceProfile,
 } from './devices'
 import { defaultEffectStates, EFFECTS, PRESETS, type EffectState } from './effects'
-import { downloadBlob, encodeVariant, resolveCodec, seededRandom } from './encoder'
+import {
+  detectSourceFrameRate,
+  downloadBlob,
+  encodeVariant,
+  resolveCodec,
+  seededRandom,
+} from './encoder'
+import { clampFps, frameCount as computeFrameCount, nearestSupportedFps } from './frame-clock'
 import { computePHash, hashDivergenceScore } from './hash'
 import { alignScriptToVAD, detectSpeechSegments } from './subtitles'
 
@@ -39,6 +46,8 @@ export type Clip = {
   duration: number
   width: number
   height: number
+  /** Detected source frame rate, or null when it could not be determined. */
+  fps: number | null
 }
 
 export type Layer = {
@@ -143,6 +152,12 @@ export type Job = {
   startTime?: number
   elapsedTime?: number
   etaSeconds?: number
+  /** Acceleration path the encoder actually used, reported by WebCodecs. */
+  acceleration?: 'prefer-hardware' | 'prefer-software' | 'no-preference'
+  /** True when frames came from the sequential decoder instead of seek fallback. */
+  sequential?: boolean
+  /** Frames duplicated because the target rate exceeded the source rate. */
+  duplicatedFrames?: number
 }
 
 export type Capabilities = {
@@ -407,6 +422,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         duration: probe.duration,
         width: probe.videoWidth,
         height: probe.videoHeight,
+        fps: null,
       }
       setClips((prev) => [...prev, next])
       setActiveClipId(next.id)
@@ -416,6 +432,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setCurrentTime(0)
       setSubtitles((s) => ({ ...s, cues: makeCues(probe.duration, s.maxWords) }))
       setMetadata((m) => ({ ...m, title: file.name.replace(/\.[^.]+$/, '') }))
+
+      // Detect the true source frame rate so a 60/120 fps upload is not
+      // silently exported at the default 30.
+      const sourceFps = await detectSourceFrameRate(url)
+      if (sourceFps) {
+        setClips((prev) => prev.map((c) => (c.id === next.id ? { ...c, fps: sourceFps } : c)))
+        setExportCfg((cfg) => ({ ...cfg, fps: nearestSupportedFps(sourceFps, cfg.fps) }))
+      }
 
       // Decode Audio offline with mediabunny
       try {
@@ -442,6 +466,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setCurrentTime(0)
       setSubtitles((s) => ({ ...s, cues: makeCues(target.duration, s.maxWords) }))
       setMetadata((m) => ({ ...m, title: target.name.replace(/\.[^.]+$/, '') }))
+      if (target.fps) {
+        setExportCfg((cfg) => ({ ...cfg, fps: nearestSupportedFps(target.fps, cfg.fps) }))
+      }
       decodeMediaAudio(target.url)
         .then((buf) => setSourceAudioBuffer(buf))
         .catch(() => setSourceAudioBuffer(null))
@@ -559,7 +586,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const patchRealpass = useCallback((patch: Partial<RealPassState>) => setRealpass((r) => ({ ...r, ...patch })), [])
   const patchSubtitles = useCallback((patch: Partial<SubtitleState>) => setSubtitles((s) => ({ ...s, ...patch })), [])
   const patchMetadata = useCallback((patch: Partial<MetadataState>) => setMetadata((m) => ({ ...m, ...patch })), [])
-  const patchExport = useCallback((patch: Partial<ExportState>) => setExportCfg((e) => ({ ...e, ...patch })), [])
+  const patchExport = useCallback(
+    (patch: Partial<ExportState>) =>
+      setExportCfg((e) => {
+        const next = { ...e, ...patch }
+        // No invalid or out-of-range frame rate ever reaches the encoder.
+        if (patch.fps !== undefined) next.fps = clampFps(patch.fps, e.fps)
+        return next
+      }),
+    [],
+  )
 
   const generateCues = useCallback(() => {
     setSubtitles((s) => ({
@@ -725,7 +761,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       getComputedStyle(document.documentElement).getPropertyValue('--primary').trim() || '#ffffff'
     const cfg = input.exportCfg
     const span = Math.max(input.trimOut - input.trimIn, 0.1)
-    const frames = Math.max(1, Math.round(span * cfg.fps))
+    // Same helper the encoder uses, so queue totals and progress always agree.
+    const frames = computeFrameCount(0, span, cfg.fps)
     const seedBase = input.magic.reseedPerExport ? Math.floor(Math.random() * 100000) : input.magic.seed
 
     let extension: 'mp4' | 'webm' = 'mp4'
@@ -884,6 +921,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           bytes: result.blob.size,
           frames: result.frames,
           encodedFrames: result.frames,
+          acceleration: result.acceleration,
+          sequential: result.sequential,
+          duplicatedFrames: result.duplicated,
         })
       } catch (error) {
         if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
@@ -959,7 +999,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const text = e.target?.result as string
         const session = JSON.parse(text)
         if (session.metadata) setMetadata(session.metadata)
-        if (session.exportCfg) setExportCfg(session.exportCfg)
+        if (session.exportCfg) {
+          setExportCfg({ ...session.exportCfg, fps: clampFps(session.exportCfg.fps) })
+        }
         if (session.magic) setMagic(session.magic)
         if (session.realpass) setRealpass(session.realpass)
         if (session.subtitles) setSubtitles(session.subtitles)
@@ -1102,11 +1144,15 @@ export function useStudio() {
 }
 
 export function formatTimecode(seconds: number, fps = 30) {
-  const safe = Math.max(0, seconds)
+  const rate = clampFps(fps)
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0)
   const m = Math.floor(safe / 60)
   const s = Math.floor(safe % 60)
-  const f = Math.floor((safe % 1) * fps)
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`
+  const lastFrame = Math.max(0, Math.ceil(rate) - 1)
+  // Float noise must never produce a frame field equal to the frame rate.
+  const f = Math.min(lastFrame, Math.floor((safe % 1) * rate))
+  const width = Math.max(2, String(lastFrame).length)
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(width, '0')}`
 }
 
 export function formatBytes(bytes: number) {
