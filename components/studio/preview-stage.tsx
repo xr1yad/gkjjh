@@ -16,8 +16,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Chip, SegmentedControl } from '@/components/studio/controls'
 import { Button } from '@/components/ui/button'
 import { ASPECTS } from '@/lib/studio/devices'
+import { VideoFrameFeed, type PlaybackStats } from '@/lib/studio/playback'
 import { coverFit, PreviewRenderer } from '@/lib/studio/renderer'
 import { formatTimecode, useStudio } from '@/lib/studio/store'
+import { frameIndexAt, resolveFrameRate } from '@/lib/studio/timing'
 import { cn } from '@/lib/utils'
 
 export function PreviewStage() {
@@ -55,10 +57,17 @@ export function PreviewStage() {
 
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const rendererRef = useRef<PreviewRenderer | null>(null)
+  const feedRef = useRef<VideoFrameFeed | null>(null)
   const [glError, setGlError] = useState<string | null>(null)
   const [box, setBox] = useState({ w: 0, h: 0 })
   const [guides, setGuides] = useState(true)
-  const [fps, setFps] = useState(0)
+  const [stats, setStats] = useState<PlaybackStats>({
+    renderFps: 0,
+    sourceFps: 0,
+    droppedFrames: 0,
+    totalFrames: 0,
+    degraded: false,
+  })
 
   const live = useRef({
     playing,
@@ -72,6 +81,7 @@ export function PreviewStage() {
     currentTime,
     setCurrentTime,
     setPlaying,
+    fps: exportCfg.fps,
   })
   live.current = {
     playing,
@@ -85,6 +95,7 @@ export function PreviewStage() {
     currentTime,
     setCurrentTime,
     setPlaying,
+    fps: exportCfg.fps,
   }
 
   useEffect(() => {
@@ -119,14 +130,17 @@ export function PreviewStage() {
     }
     rendererRef.current = renderer
 
+    const feed = new VideoFrameFeed()
+    feedRef.current = feed
+
     let raf = 0
     let last = performance.now()
     let clock = 0
-    let publishedAt = 0
+    let statsAt = performance.now()
     let published = 0
+    let publishedFrame = -1
     let virtual = 0
-    let frames = 0
-    let fpsAt = performance.now()
+    let attachedVideo: HTMLVideoElement | null = null
 
     const loop = (now: number) => {
       raf = requestAnimationFrame(loop)
@@ -139,19 +153,38 @@ export function PreviewStage() {
       const video = videoRef.current
       let time = virtual
 
+      // Keep the feed pointed at the live element across clip swaps.
+      if (video !== attachedVideo) {
+        attachedVideo = video
+        if (video) feed.attach(video)
+        else feed.detach()
+      }
+
       // An external seek wins over the local clock.
       if (Math.abs(state.currentTime - published) > 0.14) {
         virtual = state.currentTime
         time = virtual
+        feed.invalidate()
       }
 
       if (video && state.clip) {
-        renderer.uploadFrame(video)
-        time = video.currentTime
+        // The upload is the expensive operation, so it happens only when the
+        // decoder has actually presented a new frame. Between frames we redraw
+        // the existing texture, which keeps time-animated effects smooth
+        // without re-sending pixels the GPU already has.
+        const presented = feed.take()
+        if (presented) renderer.uploadFrame(video)
+
+        // Prefer the frame's own presentation time over currentTime: it is the
+        // exact media time of the pixels on screen, so the timecode, subtitles
+        // and layer visibility line up with what is actually displayed.
+        time = presented?.mediaTime ?? feed.mediaTime ?? video.currentTime
+
         if (time >= state.trimOut - 0.03) {
           if (state.loop) {
             video.currentTime = state.trimIn
             time = state.trimIn
+            feed.invalidate()
           } else if (state.playing) {
             state.setPlaying(false)
           }
@@ -167,22 +200,32 @@ export function PreviewStage() {
       }
 
       clock += dt
-      const sourceAspect = state.clip ? state.clip.width / state.clip.height : state.targetAspect
+      // Cover-fit against the real decoded frame size when we have one, so a
+      // clip whose container metadata disagrees with its coded size still fits.
+      const decoded = renderer.frameSize
+      const sourceAspect = decoded
+        ? decoded.width / decoded.height
+        : state.clip
+          ? state.clip.width / state.clip.height
+          : state.targetAspect
       renderer.draw({
         time: clock,
         uniforms: state.uniforms,
         cover: coverFit(sourceAspect, state.targetAspect),
       })
 
-      frames += 1
-      if (now - fpsAt > 500) {
-        setFps(Math.round((frames * 1000) / (now - fpsAt)))
-        frames = 0
-        fpsAt = now
+      feed.tick(now)
+      if (now - statsAt > 500) {
+        statsAt = now
+        setStats(feed.stats())
       }
 
-      if (now - publishedAt > 66) {
-        publishedAt = now
+      // Publishing to React re-renders every studio panel, so it only happens
+      // when the displayed frame actually changes at the project frame rate.
+      const rate = resolveFrameRate(state.fps)
+      const frameIndex = frameIndexAt(time, rate)
+      if (frameIndex !== publishedFrame) {
+        publishedFrame = frameIndex
         published = time
         state.setCurrentTime(time)
       }
@@ -190,6 +233,8 @@ export function PreviewStage() {
     raf = requestAnimationFrame(loop)
     return () => {
       cancelAnimationFrame(raf)
+      feed.detach()
+      feedRef.current = null
       renderer.destroy()
       rendererRef.current = null
     }
@@ -248,7 +293,26 @@ export function PreviewStage() {
         </button>
         <div className="ml-auto flex items-center gap-1.5">
           <Chip>{outputSize.width}×{outputSize.height}</Chip>
-          <Chip tone={fps > 45 ? 'active' : fps > 24 ? 'default' : 'warn'}>{fps} fps preview</Chip>
+          <Chip tone={stats.renderFps > 45 ? 'active' : stats.renderFps > 24 ? 'default' : 'warn'}>
+            {stats.renderFps} fps render
+          </Chip>
+          {clip ? (
+            <Chip
+              tone={stats.sourceFps >= 45 ? 'active' : stats.sourceFps >= 20 ? 'default' : 'warn'}
+              title={
+                stats.degraded
+                  ? 'Estimated: this browser has no requestVideoFrameCallback'
+                  : 'Frames per second the decoder is presenting'
+              }
+            >
+              {stats.sourceFps} fps decode{stats.degraded ? '*' : ''}
+            </Chip>
+          ) : null}
+          {clip && stats.droppedFrames > 0 ? (
+            <Chip tone="warn" title="Frames decoded but not presented in time">
+              {stats.droppedFrames} dropped
+            </Chip>
+          ) : null}
           <Chip>{clip ? 'source: local file' : 'source: internal signal'}</Chip>
         </div>
       </div>

@@ -27,7 +27,6 @@ import {
 } from './devices'
 import { defaultEffectStates, EFFECTS, PRESETS, type EffectState } from './effects'
 import { downloadBlob, encodeVariant, resolveCodec, seededRandom } from './encoder'
-import { computePHash, hashDivergenceScore } from './hash'
 import { alignScriptToVAD, detectSpeechSegments } from './subtitles'
 
 export type Clip = {
@@ -667,18 +666,27 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     return subtitles.cues.find((c) => currentTime >= c.start && currentTime < c.end) ?? null
   }, [subtitles.enabled, subtitles.cues, currentTime])
 
-  // Real Perceptual Image Hash Divergence Calculation
+  /**
+   * Projected perceptual-hash divergence for the current Magic settings.
+   *
+   * This is a model of the shader perturbations, not a measurement. It used to
+   * call computePHash() on the live preview canvas on every time update, which
+   * meant a drawImage + getImageData readback from the WebGL canvas ~30x per
+   * second. Reading pixels back stalls the GPU pipeline until every queued draw
+   * completes, and it was the single largest source of dropped frames during 4K
+   * playback. The hash it computed was then discarded in favour of the formula
+   * below, so the stall bought nothing.
+   *
+   * Depending only on the Magic parameters also means this no longer
+   * invalidates on every frame.
+   */
   const measuredHashDivergence = useMemo(() => {
-    if (!magic.enabled || !canvasRef.current) return 0.05
-    try {
-      const hash = computePHash(canvasRef.current)
-      // Dynamic hash difference estimation from shader perturbations
-      const baseDist = Math.min(1.0, 0.25 + magic.strength * 0.35 + magic.dct * 0.25 + magic.jitter * 0.15)
-      return baseDist
-    } catch {
-      return 0.45
-    }
-  }, [magic, canvasRef, currentTime])
+    if (!magic.enabled) return 0.05
+    return Math.min(
+      1,
+      0.25 + magic.strength * 0.35 + magic.dct * 0.25 + magic.jitter * 0.15,
+    )
+  }, [magic.enabled, magic.strength, magic.dct, magic.jitter])
 
   /* ---- Encode queue: WebCodecs + Web Audio encoding ---- */
   const [exporting, setExporting] = useState(false)

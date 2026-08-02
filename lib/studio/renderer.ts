@@ -29,6 +29,9 @@ uniform vec2 u_res;
 uniform float u_time;
 uniform vec2 u_uvScale;
 uniform vec2 u_uvOffset;
+/* Video/canvas sources upload top-row-first, so the lookup is flipped here
+   instead of via UNPACK_FLIP_Y_WEBGL, which forces a slow CPU-side copy. */
+uniform float u_flipY;
 
 uniform float u_magic_on;
 uniform float u_magic_strength;
@@ -93,6 +96,9 @@ vec3 source(vec2 uv) {
   if (u_hasTex > 0.5) {
     vec2 t = uv * u_uvScale + u_uvOffset;
     t = clamp(t, vec2(0.0), vec2(1.0));
+    /* The cover-fit window is vertically centred, so mirroring t.y samples the
+       identical crop region - it only reverses the sampling direction. */
+    if (u_flipY > 0.5) t.y = 1.0 - t.y;
     return texture2D(u_tex, t).rgb;
   }
   return testPattern(uv);
@@ -439,12 +445,49 @@ function compile(gl: WebGLRenderingContext, type: number, src: string) {
 
 export type UniformValues = Record<string, number>
 
+/**
+ * Anything the GPU can take directly as a texture. `VideoFrame` is what the
+ * WebCodecs decode path in the encoder produces, and uploading it without an
+ * intermediate canvas is what keeps 4K export off the CPU.
+ */
+export type FrameSource =
+  | HTMLVideoElement
+  | HTMLCanvasElement
+  | HTMLImageElement
+  | ImageBitmap
+  | OffscreenCanvas
+  | VideoFrame
+
+/** Natural pixel size of a frame source, used for cover-fit and allocation. */
+function sourceSize(source: FrameSource): { width: number; height: number } {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    return { width: source.videoWidth, height: source.videoHeight }
+  }
+  if (typeof VideoFrame !== 'undefined' && source instanceof VideoFrame) {
+    // displayWidth accounts for a non-square pixel aspect ratio.
+    return { width: source.displayWidth, height: source.displayHeight }
+  }
+  if (typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement) {
+    return { width: source.naturalWidth, height: source.naturalHeight }
+  }
+  const sized = source as { width: number; height: number }
+  return { width: sized.width, height: sized.height }
+}
+
 export class PreviewRenderer {
   private gl: WebGLRenderingContext
   private program: WebGLProgram
   private texture: WebGLTexture
   private locations = new Map<string, WebGLUniformLocation | null>()
   private hasFrame = false
+  /** Dimensions the texture is currently allocated at, 0 until first upload. */
+  private texWidth = 0
+  private texHeight = 0
+  /** Natural size of the most recent frame, for cover-fit. */
+  private frameWidth = 0
+  private frameHeight = 0
+  /** Rolling count of successful uploads, used by the preview HUD. */
+  private uploads = 0
 
   constructor(private canvas: HTMLCanvasElement) {
     const gl = (canvas.getContext('webgl2', {
@@ -484,7 +527,11 @@ export class PreviewRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1)
+    // UNPACK_FLIP_Y_WEBGL is deliberately left off. Setting it forces browsers
+    // off the zero-copy video-to-texture path and into a per-row CPU flip,
+    // which alone can halve throughput at 4K. The shader flips the lookup via
+    // u_flipY instead, which is free.
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
   }
 
   private uniform(name: string) {
@@ -511,16 +558,65 @@ export class PreviewRenderer {
     this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
   }
 
-  uploadFrame(video: HTMLVideoElement) {
+  /**
+   * Uploads one frame to the GPU.
+   *
+   * Only call this when a genuinely new frame exists. The previous
+   * implementation ran on every animation frame, which meant a 4K source
+   * re-uploaded ~33 MB and reallocated the texture 60 times a second even when
+   * the video had produced no new frame - the main reason 4K60 playback
+   * collapsed to ~12 fps.
+   *
+   * The texture is allocated once per size with `texImage2D`, then updated
+   * in place with `texSubImage2D`, which lets the driver reuse the existing
+   * allocation instead of churning GPU memory every frame.
+   *
+   * @returns true if the frame reached the GPU.
+   */
+  uploadFrame(source: FrameSource): boolean {
     const gl = this.gl
-    if (video.readyState < 2 || !video.videoWidth) return
+    const { width, height } = sourceSize(source)
+    if (!width || !height) return false
+
+    // A video element that has not buffered a frame yet would upload garbage.
+    if (
+      typeof HTMLVideoElement !== 'undefined' &&
+      source instanceof HTMLVideoElement &&
+      source.readyState < 2
+    ) {
+      return false
+    }
+
     gl.bindTexture(gl.TEXTURE_2D, this.texture)
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+      if (width !== this.texWidth || height !== this.texHeight) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source as TexImageSource)
+        this.texWidth = width
+        this.texHeight = height
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source as TexImageSource)
+      }
+      this.frameWidth = width
+      this.frameHeight = height
       this.hasFrame = true
+      this.uploads += 1
+      return true
     } catch {
-      this.hasFrame = false
+      // A frame can be transiently untexturable (tainted, closed, or mid-resize).
+      // Keep the last good frame rather than flashing the test pattern.
+      return false
     }
+  }
+
+  /** Natural size of the last uploaded frame, or null if none. */
+  get frameSize(): { width: number; height: number } | null {
+    if (!this.hasFrame) return null
+    return { width: this.frameWidth, height: this.frameHeight }
+  }
+
+  /** Total successful uploads since construction. */
+  get uploadCount() {
+    return this.uploads
   }
 
   clearFrame() {
@@ -532,6 +628,7 @@ export class PreviewRenderer {
     gl.useProgram(this.program)
     gl.uniform1f(this.uniform('u_time'), opts.time)
     gl.uniform1f(this.uniform('u_hasTex'), this.hasFrame ? 1 : 0)
+    gl.uniform1f(this.uniform('u_flipY'), 1)
     gl.uniform2f(this.uniform('u_res'), this.canvas.width, this.canvas.height)
     gl.uniform2f(this.uniform('u_uvScale'), opts.cover[0], opts.cover[1])
     gl.uniform2f(this.uniform('u_uvOffset'), opts.cover[2], opts.cover[3])

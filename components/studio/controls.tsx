@@ -255,13 +255,16 @@ export function Chip({
   children,
   tone = 'default',
   className,
+  title,
 }: {
   children: ReactNode
   tone?: 'default' | 'active' | 'warn'
   className?: string
+  title?: string
 }) {
   return (
     <span
+      title={title}
       className={cn(
         'inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] tracking-wide uppercase',
         tone === 'default' && 'border-border bg-muted/60 text-muted-foreground',

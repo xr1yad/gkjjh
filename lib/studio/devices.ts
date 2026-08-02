@@ -135,7 +135,14 @@ export const RESOLUTIONS = [
   { id: '2160', label: '2160p 4K', short: 2160 },
 ] as const
 
-export const FRAMERATES = [24, 25, 30, 50, 60] as const
+/**
+ * Selectable export frame rates, including high frame rate up to 120.
+ *
+ * The exact rational form of each rate lives in `lib/studio/timing.ts`; this
+ * re-export keeps the existing import sites working while making the timing
+ * table the single source of truth.
+ */
+export { MAX_FRAME_RATE, RATE_TABLE as FRAMERATES } from './timing'
 
 export const LANGUAGES = [
   'English (US)',
